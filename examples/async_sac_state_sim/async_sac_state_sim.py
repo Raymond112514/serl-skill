@@ -174,7 +174,7 @@ def learner(rng, agent: SACAgent, replay_buffer, replay_iterator):
     """
     # set up wandb and logging
     wandb_logger = make_wandb_logger(
-        project="serl_dev",
+        project="serl_cube",
         description=FLAGS.exp_name or FLAGS.env,
         debug=FLAGS.debug,
     )

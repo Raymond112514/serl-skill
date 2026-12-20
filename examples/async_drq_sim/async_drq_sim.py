@@ -20,6 +20,8 @@ from serl_launcher.agents.continuous.drq import DrQAgent
 from serl_launcher.common.evaluation import evaluate
 from serl_launcher.utils.timer_utils import Timer
 from serl_launcher.wrappers.chunking import ChunkingWrapper
+from serl_launcher.wrappers.drop_wrist import DropWristWrapper
+from serl_launcher.wrappers.mask_background import MaskBackgroundWrapper
 from serl_launcher.utils.train_utils import concat_batches
 
 from agentlace.trainer import TrainerServer, TrainerClient
@@ -66,8 +68,20 @@ flags.DEFINE_string("ip", "localhost", "IP address of the learner.")
 # "small" is a 4 layer convnet, "resnet" and "mobilenet" are frozen with pretrained weights
 flags.DEFINE_string("encoder_type", "resnet-pretrained", "Encoder type.")
 flags.DEFINE_string("demo_path", None, "Path to the demo data.")
+flags.DEFINE_boolean(
+    "mask_background",
+    False,
+    "Set background pixels to black before the image encoder.",
+)
+flags.DEFINE_boolean(
+    "front_only",
+    False,
+    "Train on the front camera image only. Drop the wrist image.",
+)
 flags.DEFINE_integer("checkpoint_period", 0, "Period to save checkpoints.")
 flags.DEFINE_string("checkpoint_path", None, "Path to save checkpoints.")
+flags.DEFINE_string("resume_path", None, "Checkpoint directory to restore before training.")
+flags.DEFINE_integer("resume_step", None, "Checkpoint step to restore before training.")
 
 flags.DEFINE_boolean(
     "debug", False, "Debug mode."
@@ -83,6 +97,26 @@ sharding = jax.sharding.PositionalSharding(devices)
 
 def print_green(x):
     return print("\033[92m {}\033[00m".format(x))
+
+
+def make_env(render_mode=None):
+    if render_mode is None:
+        env = gym.make(FLAGS.env)
+    else:
+        env = gym.make(FLAGS.env, render_mode=render_mode)
+
+    if FLAGS.env == "PandaPickCube-v0":
+        env = gym.wrappers.FlattenObservation(env)
+    if FLAGS.env == "PandaPickCubeVision-v0":
+        env = SERLObsWrapper(env)
+        if FLAGS.front_only:
+            env = DropWristWrapper(env)
+        if FLAGS.mask_background:
+            env = MaskBackgroundWrapper(
+                env, image_keys=("front",) if FLAGS.front_only else ("front", "wrist")
+            )
+        env = ChunkingWrapper(env, obs_horizon=1, act_exec_horizon=None)
+    return env
 
 
 ##############################################################################
@@ -107,10 +141,7 @@ def actor(agent: DrQAgent, data_store, env, sampling_rng):
 
     client.recv_network_callback(update_params)
 
-    eval_env = gym.make(FLAGS.env)
-    if FLAGS.env == "PandaPickCubeVision-v0":
-        eval_env = SERLObsWrapper(eval_env)
-        eval_env = ChunkingWrapper(eval_env, obs_horizon=1, act_exec_horizon=None)
+    eval_env = make_env()
     eval_env = RecordEpisodeStatistics(eval_env)
 
     obs, _ = env.reset()
@@ -191,13 +222,13 @@ def learner(
     """
     # set up wandb and logging
     wandb_logger = make_wandb_logger(
-        project="serl_dev",
+        project="serl_cube",
         description=FLAGS.exp_name or FLAGS.env,
         debug=FLAGS.debug,
     )
 
     # To track the step in the training loop
-    update_steps = 0
+    update_steps = FLAGS.resume_step or 0
 
     def stats_callback(type: str, payload: dict) -> dict:
         """Callback for when server receives stats request."""
@@ -302,12 +333,23 @@ def learner(
 
         if FLAGS.checkpoint_period and update_steps % FLAGS.checkpoint_period == 0:
             assert FLAGS.checkpoint_path is not None
-            checkpoints.save_checkpoint(
-                FLAGS.checkpoint_path, agent.state, step=update_steps, keep=20
+            ckpt_dir = os.path.join(
+                FLAGS.checkpoint_path, f"checkpoint_{update_steps}"
             )
+            if not os.path.exists(ckpt_dir):
+                checkpoints.save_checkpoint(
+                    FLAGS.checkpoint_path, agent.state, step=update_steps, keep=30
+                )
 
         pbar.update(len(replay_buffer) - pbar.n)  # update replay buffer bar
         update_steps += 1
+
+    # The loop saves at the start of an update, so the last step is written here.
+    if FLAGS.checkpoint_period:
+        assert FLAGS.checkpoint_path is not None
+        checkpoints.save_checkpoint(
+            FLAGS.checkpoint_path, agent.state, step=update_steps, keep=30
+        )
 
 
 ##############################################################################
@@ -321,15 +363,9 @@ def main(_):
 
     # create env and load dataset
     if FLAGS.render:
-        env = gym.make(FLAGS.env, render_mode="human")
+        env = make_env(render_mode="human")
     else:
-        env = gym.make(FLAGS.env)
-
-    if FLAGS.env == "PandaPickCube-v0":
-        env = gym.wrappers.FlattenObservation(env)
-    if FLAGS.env == "PandaPickCubeVision-v0":
-        env = SERLObsWrapper(env)
-        env = ChunkingWrapper(env, obs_horizon=1, act_exec_horizon=None)
+        env = make_env()
 
     image_keys = [key for key in env.observation_space.keys() if key != "state"]
 
@@ -341,6 +377,12 @@ def main(_):
         image_keys=image_keys,
         encoder_type=FLAGS.encoder_type,
     )
+    if FLAGS.resume_path:
+        agent = agent.replace(
+            state=checkpoints.restore_checkpoint(
+                FLAGS.resume_path, target=agent.state, step=FLAGS.resume_step
+            )
+        )
 
     # replicate agent across devices
     # need the jnp.array to avoid a bug where device_put doesn't recognize primitives
