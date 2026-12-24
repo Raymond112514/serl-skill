@@ -6,10 +6,17 @@ import numpy as np
 class MaskBackgroundWrapper(gym.ObservationWrapper):
     """Set every pixel that is not the robot or the cube to black."""
 
-    def __init__(self, env, image_keys=("front", "wrist"), fill=0):
+    def __init__(
+        self,
+        env,
+        image_keys=("front", "wrist"),
+        fill=0,
+        drop_geoms=("floor", "target"),
+    ):
         super().__init__(env)
         self.image_keys = tuple(image_keys)
         self.fill = fill
+        self.drop_geoms = set(drop_geoms)
         self._renderer = None
         self._keep_ids = None
         self._camera_ids = None
@@ -29,8 +36,7 @@ class MaskBackgroundWrapper(gym.ObservationWrapper):
             mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, i) or f"geom_{i}"
             for i in range(model.ngeom)
         ]
-        drop = {"floor", "target"}
-        self._keep_ids = [i for i, name in enumerate(names) if name not in drop]
+        self._keep_ids = [i for i, name in enumerate(names) if name not in self.drop_geoms]
         self._camera_ids = {
             "front": base.camera_id[0],
             "wrist": base.camera_id[1],

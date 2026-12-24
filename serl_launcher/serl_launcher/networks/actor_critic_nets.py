@@ -174,6 +174,7 @@ class Policy(nn.Module):
     std_max: Optional[float] = 10.0
     tanh_squash_distribution: bool = False
     fixed_std: Optional[jnp.ndarray] = None
+    stop_gradient_encoder: bool = True
 
     @nn.compact
     def __call__(
@@ -182,7 +183,9 @@ class Policy(nn.Module):
         if self.encoder is None:
             obs_enc = observations
         else:
-            obs_enc = self.encoder(observations, train=train, stop_gradient=True)
+            obs_enc = self.encoder(
+                observations, train=train, stop_gradient=self.stop_gradient_encoder
+            )
 
         outputs = self.network(obs_enc, train=train)
 

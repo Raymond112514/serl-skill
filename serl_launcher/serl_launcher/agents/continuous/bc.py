@@ -197,6 +197,7 @@ class BCAgent(flax.struct.PyTreeNode):
                 encoder_def,
                 MLP(**network_kwargs),
                 action_dim=actions.shape[-1],
+                stop_gradient_encoder=False,
                 **policy_kwargs,
             )
         }
